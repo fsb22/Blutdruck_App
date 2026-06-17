@@ -81,6 +81,13 @@ function exportPDF(messungen) {
   const bis=fmtDate(sorted[sorted.length-1].datum);
   const today=new Date().toLocaleDateString("de-DE");
 
+  // Morgen/Abend getrennt
+  const tzOf=m=>{ if(m.tageszeit) return m.tageszeit; const h=parseInt((m.uhrzeit||"00:00").slice(0,2)); return h<12?"morgen":"abend"; };
+  const morgenArr=sorted.filter(m=>tzOf(m)==="morgen");
+  const abendArr =sorted.filter(m=>tzOf(m)==="abend");
+  const mSys=avg(morgenArr.map(m=>m.systole)), mDia=avg(morgenArr.map(m=>m.diastole));
+  const aSys=avg(abendArr.map(m=>m.systole)),  aDia=avg(abendArr.map(m=>m.diastole));
+
   // SVG Chart
   const W=520,H=170,PL=42,PR=20,PT=10,PB=32;
   const cW=W-PL-PR, cH=H-PT-PB;
@@ -126,6 +133,7 @@ function exportPDF(messungen) {
     const c=classify(m.systole,m.diastole);
     return `<tr>
       <td>${fmtDate(m.datum)}</td><td>${m.uhrzeit}</td>
+      <td>${tzOf(m)==="morgen"?"🌅":"🌙"}</td>
       <td style="font-weight:700;color:#1a4f7a">${m.systole}</td>
       <td style="font-weight:700;color:#1a6940">${m.diastole}</td>
       <td>${m.puls||"–"}</td>
@@ -178,6 +186,11 @@ tr:nth-child(even) td{background:#f8fbfe}
 <h2>Empfehlung</h2>
 <div class="rec"><strong>Basierend auf Ø ${avgSys}/${avgDia} mmHg:</strong><br/>${rec}<br/><br/>
 <em style="font-size:9.5px;color:#bbb">Automatisch generierter Hinweis – kein Ersatz für ärztliche Diagnose.</em></div>
+<h2>Morgen / Abend im Vergleich</h2>
+<div class="meta" style="margin-bottom:14px">
+  <div class="mb"><div class="v" style="font-size:18px">${morgenArr.length?`${mSys}/${mDia}`:"–"}</div><div class="l">🌅 Ø Morgen (${morgenArr.length})</div></div>
+  <div class="mb"><div class="v" style="font-size:18px">${abendArr.length?`${aSys}/${aDia}`:"–"}</div><div class="l">🌙 Ø Abend (${abendArr.length})</div></div>
+</div>
 <h2>WHO-Klassifikation (Referenz)</h2>
 <table class="who" style="margin-bottom:14px">
 <tr><th>Systole</th><th>Diastole</th><th>Kategorie</th><th>Empfehlung</th></tr>
@@ -189,7 +202,7 @@ tr:nth-child(even) td{background:#f8fbfe}
 <tr><td>≥180</td><td>≥110</td><td style="color:#c0392b">Grad 3</td><td>Sofort zum Arzt</td></tr>
 </table>
 <h2>Messtabelle (letzte ${Math.min(sorted.length,50)} Messungen)</h2>
-<table><tr><th>Datum</th><th>Uhrzeit</th><th>Systole</th><th>Diastole</th><th>Puls</th><th>Klassifikation</th><th>Notiz</th></tr>
+<table><tr><th>Datum</th><th>Uhrzeit</th><th>Zeit</th><th>Systole</th><th>Diastole</th><th>Puls</th><th>Klassifikation</th><th>Notiz</th></tr>
 ${rows}</table>
 <div class="ft"><span>Blutdruck-Tracker · ${today}</span><span>${von} – ${bis} · ${sorted.length} Messungen</span></div>
 </body></html>`;
@@ -218,22 +231,32 @@ function App() {
   const [form, setForm]   = useState({
     datum: new Date().toISOString().slice(0,10),
     uhrzeit: new Date().toTimeString().slice(0,5),
+    tageszeit: new Date().getHours()<12?"morgen":"abend",
     systole:"", diastole:"", puls:"", notiz:""
   });
   const [saved, setSaved] = useState(false);
   const [delId, setDelId] = useState(null);
+  const fileRef = useRef(null);
 
   const sorted = useMemo(()=>[...data].sort((a,b)=>(a.datum+a.uhrzeit).localeCompare(b.datum+b.uhrzeit)),[data]);
   const chartD = sorted.map(m=>({label:`${m.datum.slice(5)} ${m.uhrzeit}`,Systole:m.systole,Diastole:m.diastole}));
 
   const stats = useMemo(()=>{
     if(!data.length) return null;
+    const tzOf=m=>{ if(m.tageszeit) return m.tageszeit; const h=parseInt((m.uhrzeit||"00:00").slice(0,2)); return h<12?"morgen":"abend"; };
+    const morgen=data.filter(m=>tzOf(m)==="morgen");
+    const abend =data.filter(m=>tzOf(m)==="abend");
+    const grp=arr=>arr.length?{
+      sys:avg(arr.map(m=>m.systole)), dia:avg(arr.map(m=>m.diastole)),
+      puls:avg(arr.filter(m=>m.puls).map(m=>m.puls)), n:arr.length
+    }:null;
     return {
       sys:avg(data.map(m=>m.systole)), dia:avg(data.map(m=>m.diastole)),
       puls:avg(data.filter(m=>m.puls).map(m=>m.puls)),
       maxSys:Math.max(...data.map(m=>m.systole)), minSys:Math.min(...data.map(m=>m.systole)),
       maxDia:Math.max(...data.map(m=>m.diastole)), minDia:Math.min(...data.map(m=>m.diastole)),
-      n:data.length
+      n:data.length,
+      morgen:grp(morgen), abend:grp(abend)
     };
   },[data]);
 
@@ -250,6 +273,83 @@ function App() {
   function del(id) {
     const updated=data.filter(m=>m.id!==id);
     setData(updated); save(updated); setDelId(null);
+  }
+
+  // Tageszeit mit Fallback für Altdaten (vor Einführung des Feldes)
+  function tz(m){
+    if(m.tageszeit) return m.tageszeit;
+    const h=parseInt((m.uhrzeit||"00:00").slice(0,2));
+    return h<12?"morgen":"abend";
+  }
+
+  // ── CSV Export ──
+  function exportCSV(){
+    if(!data.length) return;
+    const head=["datum","uhrzeit","tageszeit","systole","diastole","puls","notiz"];
+    const esc=v=>{ const s=(v==null?"":String(v)); return /[",;\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s; };
+    const rows=[...data].sort((a,b)=>(a.datum+a.uhrzeit).localeCompare(b.datum+b.uhrzeit))
+      .map(m=>[m.datum,m.uhrzeit,tz(m),m.systole,m.diastole,m.puls||"",m.notiz||""].map(esc).join(";"));
+    const csv="\uFEFF"+head.join(";")+"\n"+rows.join("\n");
+    const b=new Blob([csv],{type:"text/csv;charset=utf-8"});
+    const u=URL.createObjectURL(b);
+    const a=document.createElement("a");
+    a.href=u; a.download=`blutdruck_${new Date().toISOString().slice(0,10)}.csv`;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(()=>URL.revokeObjectURL(u),1000);
+  }
+
+  // ── CSV Import (parst ein einfaches Feld; ; oder , als Trenner; mit Quotes) ──
+  function parseCSV(text){
+    text=text.replace(/^\uFEFF/,"").replace(/\r\n/g,"\n").replace(/\r/g,"\n");
+    const lines=text.split("\n").filter(l=>l.trim()!=="");
+    if(lines.length<2) return [];
+    const delim=(lines[0].match(/;/g)||[]).length >= (lines[0].match(/,/g)||[]).length ? ";" : ",";
+    const splitLine=line=>{
+      const out=[]; let cur="",q=false;
+      for(let i=0;i<line.length;i++){
+        const c=line[i];
+        if(q){ if(c==='"'){ if(line[i+1]==='"'){cur+='"';i++;} else q=false; } else cur+=c; }
+        else { if(c==='"') q=true; else if(c===delim){out.push(cur);cur="";} else cur+=c; }
+      }
+      out.push(cur); return out;
+    };
+    const head=splitLine(lines[0]).map(h=>h.trim().toLowerCase());
+    const idx=n=>head.indexOf(n);
+    const out=[];
+    for(let i=1;i<lines.length;i++){
+      const c=splitLine(lines[i]);
+      const sys=parseInt(c[idx("systole")]), dia=parseInt(c[idx("diastole")]);
+      if(!sys||!dia) continue;
+      const datum=(c[idx("datum")]||"").trim();
+      const uhrzeit=(c[idx("uhrzeit")]||"00:00").trim();
+      let tageszeit=(idx("tageszeit")>=0?(c[idx("tageszeit")]||"").trim().toLowerCase():"");
+      if(tageszeit!=="morgen"&&tageszeit!=="abend") tageszeit=parseInt(uhrzeit.slice(0,2))<12?"morgen":"abend";
+      const pulsRaw=idx("puls")>=0?parseInt(c[idx("puls")]):NaN;
+      out.push({
+        datum,uhrzeit,tageszeit,systole:sys,diastole:dia,
+        puls:isNaN(pulsRaw)?null:pulsRaw,
+        notiz:idx("notiz")>=0?(c[idx("notiz")]||"").trim():"",
+        id:Date.now()+Math.floor(Math.random()*1e6)+i
+      });
+    }
+    return out;
+  }
+
+  function importCSV(file){
+    const r=new FileReader();
+    r.onload=()=>{
+      try{
+        const parsed=parseCSV(String(r.result));
+        if(!parsed.length){ alert("Keine gültigen Messungen in der Datei gefunden."); return; }
+        // Duplikate vermeiden: Schlüssel aus datum+uhrzeit+sys+dia
+        const seen=new Set(data.map(m=>`${m.datum}|${m.uhrzeit}|${m.systole}|${m.diastole}`));
+        const neu=parsed.filter(m=>!seen.has(`${m.datum}|${m.uhrzeit}|${m.systole}|${m.diastole}`));
+        const updated=[...data,...neu];
+        setData(updated); save(updated);
+        alert(`${neu.length} neue Messung(en) importiert${parsed.length-neu.length>0?`, ${parsed.length-neu.length} Duplikat(e) übersprungen`:""}.`);
+      }catch(e){ alert("Datei konnte nicht gelesen werden."); }
+    };
+    r.readAsText(file);
   }
 
   const cls = form.systole&&form.diastole ? classify(parseInt(form.systole),parseInt(form.diastole)) : null;
@@ -310,7 +410,19 @@ function App() {
             <div><label style={S.lbl}>Datum</label>
               <input type="date" style={S.inp} value={form.datum} onChange={e=>setForm(f=>({...f,datum:e.target.value}))}/></div>
             <div><label style={S.lbl}>Uhrzeit</label>
-              <input type="time" style={S.inp} value={form.uhrzeit} onChange={e=>setForm(f=>({...f,uhrzeit:e.target.value}))}/></div>
+              <input type="time" style={S.inp} value={form.uhrzeit} onChange={e=>{const v=e.target.value;setForm(f=>({...f,uhrzeit:v,tageszeit:parseInt(v.slice(0,2))<12?"morgen":"abend"}))}}/></div>
+          </div>
+          <div style={{marginBottom:14}}>
+            <label style={S.lbl}>Tageszeit</label>
+            <div style={{display:"flex",gap:10}}>
+              {[["morgen","🌅 Morgen"],["abend","🌙 Abend"]].map(([k,l])=>(
+                <button key={k} onClick={()=>setForm(f=>({...f,tageszeit:k}))}
+                  style={{flex:1,padding:"11px",borderRadius:10,cursor:"pointer",fontSize:14,fontWeight:600,
+                    border:form.tageszeit===k?"1px solid #4a9fd4":"1px solid #1e3350",
+                    background:form.tageszeit===k?"#1a3a5c":"#1a2d3f",
+                    color:form.tageszeit===k?"#4a9fd4":"#5a7a94"}}>{l}</button>
+              ))}
+            </div>
           </div>
           <div style={S.row}>
             <div><label style={S.lbl}>Systole (oben)</label>
@@ -347,6 +459,18 @@ function App() {
           {data.length>0&&(
             <button onClick={()=>exportPDF(data)} style={S.expBtn}>📄 Arztbericht als PDF exportieren</button>
           )}
+          <div style={{display:"flex",gap:10,marginBottom:14}}>
+            <button onClick={exportCSV} disabled={!data.length}
+              style={{flex:1,background:data.length?"#1a2d3f":"#141f2e",border:"1px solid #1e3350",borderRadius:10,color:data.length?"#8ab4d4":"#3a5a74",padding:"11px",fontSize:13,fontWeight:600,cursor:data.length?"pointer":"default"}}>
+              ⬇ CSV sichern
+            </button>
+            <button onClick={()=>fileRef.current&&fileRef.current.click()}
+              style={{flex:1,background:"#1a2d3f",border:"1px solid #1e3350",borderRadius:10,color:"#8ab4d4",padding:"11px",fontSize:13,fontWeight:600,cursor:"pointer"}}>
+              ⬆ CSV importieren
+            </button>
+            <input ref={fileRef} type="file" accept=".csv,text/csv" style={{display:"none"}}
+              onChange={e=>{const f=e.target.files[0]; if(f) importCSV(f); e.target.value="";}}/>
+          </div>
           {sorted.length===0&&<div style={{textAlign:"center",color:"#4a6a84",padding:"40px 0"}}>Noch keine Messungen.</div>}
           {sorted.length>1&&(
             <div style={{...S.card,marginBottom:16}}>
@@ -371,7 +495,7 @@ function App() {
               <div key={m.id} style={S.card}>
                 <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start"}}>
                   <div>
-                    <div style={{fontSize:12,color:"#6a9bbf",marginBottom:3}}>{fmtDate(m.datum)} · {m.uhrzeit}</div>
+                    <div style={{fontSize:12,color:"#6a9bbf",marginBottom:3}}>{fmtDate(m.datum)} · {m.uhrzeit} · {tz(m)==="morgen"?"🌅":"🌙"}</div>
                     <div style={{fontSize:24,fontWeight:700,letterSpacing:-1}}>
                       <span style={{color:"#4a9fd4"}}>{m.systole}</span>
                       <span style={{color:"#3a5a74",margin:"0 4px"}}>/</span>
@@ -420,6 +544,29 @@ function App() {
                 <div style={{fontSize:13,color:"#c8d8e8",lineHeight:1.6}}>{recommend(stats.sys,stats.dia)}</div>
                 <div style={{fontSize:11,color:"#4a6a84",marginTop:7}}>⚕️ Kein Ersatz für ärztliche Diagnose.</div>
               </div>
+              {(stats.morgen||stats.abend)&&(
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:14}}>
+                  {[["🌅 Morgen",stats.morgen],["🌙 Abend",stats.abend]].map(([title,g])=>(
+                    <div key={title} style={S.card}>
+                      <div style={{fontSize:12,color:"#6a9bbf",marginBottom:6}}>{title}</div>
+                      {g?(
+                        <>
+                          <div style={{fontSize:26,fontWeight:700,letterSpacing:-1}}>
+                            <span style={{color:"#4a9fd4"}}>{g.sys}</span>
+                            <span style={{color:"#2d4a60",margin:"0 3px"}}>/</span>
+                            <span style={{color:"#2ecc71"}}>{g.dia}</span>
+                          </div>
+                          {g.puls>0&&<div style={{color:"#e8a04a",fontSize:12,marginTop:3}}>♥ Ø {g.puls}</div>}
+                          <div style={{fontSize:11,color:"#4a6a84",marginTop:4}}>{g.n} Messung{g.n!==1?"en":""}</div>
+                          <span style={{...S.badge(classify(g.sys,g.dia).color),fontSize:11,marginTop:6}}>{classify(g.sys,g.dia).label}</span>
+                        </>
+                      ):(
+                        <div style={{fontSize:13,color:"#3a5a74",padding:"8px 0"}}>Keine Daten</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
               <div style={S.sg}>
                 {[["maxSys","Max Sys.","#4a9fd4"],["minSys","Min Sys.","#4a9fd4"],["maxDia","Max Dia.","#2ecc71"],["minDia","Min Dia.","#2ecc71"]].map(([k,l,c])=>(
                   <div key={k} style={S.sc}><div style={{fontSize:24,fontWeight:700,color:c}}>{stats[k]}</div><div style={{fontSize:10,color:"#6a9bbf",marginTop:2}}>{l}</div></div>
