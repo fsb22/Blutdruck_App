@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Blutdruck" />
+  <meta name="theme-color" content="#0f1923" />
+  <title>Blutdruck-Tracker</title>
+
+  <!-- PWA Manifest inline -->
+  <link rel="manifest" href="manifest.json" />
+
+  <!-- Apple Touch Icon (emoji fallback) -->
+  <link rel="apple-touch-icon" href="icon.png" />
+
+  <!-- React + Babel + Recharts from CDN -->
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/recharts/2.8.0/Recharts.min.js"></script>
+
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; background: #0f1923; }
+    body { -webkit-tap-highlight-color: transparent; -webkit-text-size-adjust: 100%; }
+    input[type=number]::-webkit-inner-spin-button,
+    input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; }
+    input { -webkit-appearance: none; border-radius: 10px; }
+    #root { height: 100%; }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useMemo, useRef } = React;
+const {
+  LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip,
+  ReferenceLine, ResponsiveContainer, Legend
+} = Recharts;
+
+// ── Storage ──────────────────────────────────────────────────────────────────
+const KEY = "blutdruck_v2";
+const load = () => { try { const r = localStorage.getItem(KEY); return r ? JSON.parse(r) : []; } catch { return []; } };
+const save = d => { try { localStorage.setItem(KEY, JSON.stringify(d)); } catch {} };
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+const avg = arr => arr.length ? Math.round(arr.reduce((a,b)=>a+b,0)/arr.length) : 0;
+const fmtDate = s => { const [y,m,d]=s.split("-"); return `${d}.${m}.${y}`; };
+
+function classify(sys, dia) {
+  if (sys<120&&dia<80)  return {label:"Optimal",           color:"#2ecc71",bg:"#0d2e1a"};
+  if (sys<130&&dia<85)  return {label:"Normal",            color:"#27ae60",bg:"#0c2418"};
+  if (sys<140&&dia<90)  return {label:"Hochnormal",        color:"#f39c12",bg:"#2e1f05"};
+  if (sys<160||dia<100) return {label:"Hypertonie Grad 1", color:"#e67e22",bg:"#2a1505"};
+  if (sys<180||dia<110) return {label:"Hypertonie Grad 2", color:"#e74c3c",bg:"#2a0a08"};
+  return                       {label:"Hypertonie Grad 3", color:"#c0392b",bg:"#220806"};
+}
+
+function recommend(sys, dia) {
+  if (sys<120&&dia<80)  return "Ihr Blutdruck ist optimal. Weiterhin regelmäßig messen und gesunden Lebensstil beibehalten.";
+  if (sys<130&&dia<85)  return "Ihr Blutdruck liegt im Normalbereich. Regelmäßige Kontrollen einmal jährlich werden empfohlen.";
+  if (sys<140&&dia<90)  return "Hochnormaler Blutdruck. Lebensstiländerungen (Bewegung, Salzreduktion, Gewicht) empfohlen. Bitte halbjährlich kontrollieren.";
+  if (sys<160||dia<100) return "Hypertonie Grad 1: Bitte sprechen Sie mit Ihrem Arzt über Lebensstiländerungen und ggf. Behandlung. Monatliche Kontrollen wichtig.";
+  if (sys<180||dia<110) return "Hypertonie Grad 2: Ärztliche Behandlung dringend empfohlen. Bitte suchen Sie zeitnah Ihren Arzt auf und messen Sie täglich.";
+  return "Hypertonie Grad 3: Bitte suchen Sie umgehend ärztliche Hilfe auf. Dieser Wert erfordert sofortige Behandlung.";
+}
+
+// ── PDF Export ───────────────────────────────────────────────────────────────
+function exportPDF(messungen) {
+  const sorted = [...messungen].sort((a,b)=>(a.datum+a.uhrzeit).localeCompare(b.datum+b.uhrzeit));
+  if (!sorted.length) return;
+  const avgSys=avg(sorted.map(m=>m.systole));
+  const avgDia=avg(sorted.map(m=>m.diastole));
+  const avgPuls=avg(sorted.filter(m=>m.puls).map(m=>m.puls));
+  const cl=classify(avgSys,avgDia);
+  const rec=recommend(avgSys,avgDia);
+  const von=fmtDate(sorted[0].datum);
+  const bis=fmtDate(sorted[sorted.length-1].datum);
+  const today=new Date().toLocaleDateString("de-DE");
+
+  // SVG Chart
+  const W=520,H=170,PL=42,PR=20,PT=10,PB=32;
+  const cW=W-PL-PR, cH=H-PT-PB;
+  const allV=sorted.flatMap(m=>[m.systole,m.diastole]);
+  const minV=Math.floor(Math.min(...allV,60)/10)*10;
+  const maxV=Math.ceil(Math.max(...allV,180)/10)*10;
+  const sy=v=>PT+cH-((v-minV)/(maxV-minV))*cH;
+  const sx=i=>PL+(i/(sorted.length-1||1))*cW;
+  let yTicks="";
+  for(let v=minV;v<=maxV;v+=20){
+    yTicks+=`<line x1="${PL}" x2="${W-PR}" y1="${sy(v)}" y2="${sy(v)}" stroke="#ddd" stroke-width="0.5"/>
+    <text x="${PL-4}" y="${sy(v)+4}" text-anchor="end" font-size="8" fill="#888">${v}</text>`;
+  }
+  const sysP=sorted.map((m,i)=>`${sx(i)},${sy(m.systole)}`).join(" ");
+  const diaP=sorted.map((m,i)=>`${sx(i)},${sy(m.diastole)}`).join(" ");
+  const dots=sorted.map((m,i)=>`<circle cx="${sx(i)}" cy="${sy(m.systole)}" r="2.5" fill="#1a6fa8"/>
+    <circle cx="${sx(i)}" cy="${sy(m.diastole)}" r="2.5" fill="#27ae60"/>`).join("");
+  const xL=sorted.map((m,i)=>{
+    if(sorted.length<=10||i%Math.ceil(sorted.length/8)===0)
+      return `<text x="${sx(i)}" y="${H-4}" text-anchor="middle" font-size="7" fill="#888">${m.datum.slice(5)}</text>`;
+    return "";
+  }).join("");
+  const chartSvg=`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" style="background:#fff;font-family:Arial">
+    ${yTicks}
+    <line x1="${PL}" x2="${W-PR}" y1="${sy(140)}" y2="${sy(140)}" stroke="#e74c3c" stroke-width="0.8" stroke-dasharray="4,3"/>
+    <line x1="${PL}" x2="${W-PR}" y1="${sy(90)}" y2="${sy(90)}" stroke="#e67e22" stroke-width="0.8" stroke-dasharray="4,3"/>
+    <text x="${W-PR+2}" y="${sy(140)+3}" font-size="7" fill="#e74c3c">140</text>
+    <text x="${W-PR+2}" y="${sy(90)+3}" font-size="7" fill="#e67e22">90</text>
+    <polyline points="${sysP}" fill="none" stroke="#1a6fa8" stroke-width="1.8"/>
+    <polyline points="${diaP}" fill="none" stroke="#27ae60" stroke-width="1.8"/>
+    ${dots}${xL}
+    <rect x="${PL}" y="${PT}" width="${cW}" height="${cH}" fill="none" stroke="#ccc" stroke-width="0.5"/>
+    <circle cx="${PL+10}" cy="${H-20}" r="3" fill="#1a6fa8"/>
+    <text x="${PL+16}" y="${H-16}" font-size="8" fill="#333">Systole</text>
+    <circle cx="${PL+62}" cy="${H-20}" r="3" fill="#27ae60"/>
+    <text x="${PL+68}" y="${H-16}" font-size="8" fill="#333">Diastole</text>
+    <line x1="${PL+118}" x2="${PL+134}" y1="${H-20}" y2="${H-20}" stroke="#e74c3c" stroke-width="0.8" stroke-dasharray="3,3"/>
+    <text x="${PL+137}" y="${H-16}" font-size="8" fill="#555">Grenzwert 140/90</text>
+  </svg>`;
+  const chartB64="data:image/svg+xml;base64,"+btoa(unescape(encodeURIComponent(chartSvg)));
+
+  const rows=sorted.slice(-50).map(m=>{
+    const c=classify(m.systole,m.diastole);
+    return `<tr>
+      <td>${fmtDate(m.datum)}</td><td>${m.uhrzeit}</td>
+      <td style="font-weight:700;color:#1a4f7a">${m.systole}</td>
+      <td style="font-weight:700;color:#1a6940">${m.diastole}</td>
+      <td>${m.puls||"–"}</td>
+      <td style="color:${c.color};font-weight:600">${c.label}</td>
+      <td style="color:#777;font-size:10px">${m.notiz||""}</td>
+    </tr>`;
+  }).join("");
+
+  const html=`<!DOCTYPE html><html lang="de"><head><meta charset="UTF-8">
+<title>Blutdruck-Bericht ${today}</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#222;padding:28px 36px}
+.hdr{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2.5px solid #1a4f7a;padding-bottom:12px;margin-bottom:16px}
+.hdr h1{font-size:19px;color:#1a4f7a;display:flex;align-items:center;gap:8px}
+.hdr p{font-size:11px;color:#666;margin-top:3px}
+.meta{display:flex;gap:16px;margin-bottom:16px;flex-wrap:wrap}
+.mb{background:#f0f6fc;border-left:3px solid #1a6fa8;padding:8px 14px;border-radius:0 6px 6px 0;min-width:100px}
+.mb .v{font-size:22px;font-weight:700;color:#1a4f7a}
+.mb .l{font-size:9px;color:#888;text-transform:uppercase;margin-top:2px;letter-spacing:.4px}
+h2{font-size:11px;color:#1a4f7a;text-transform:uppercase;letter-spacing:.5px;margin:14px 0 6px;border-bottom:1px solid #dde8f4;padding-bottom:3px}
+.rec{background:#fef9ee;border-left:3px solid #f39c12;padding:9px 13px;border-radius:0 5px 5px 0;font-size:11.5px;line-height:1.65;color:#444;margin-bottom:14px}
+.chart img{width:100%;max-width:520px;margin-bottom:14px}
+table{width:100%;border-collapse:collapse;font-size:10.5px}
+th{background:#1a4f7a;color:#fff;padding:5px 7px;text-align:left;font-size:9px;text-transform:uppercase;letter-spacing:.3px}
+td{padding:4px 7px;border-bottom:1px solid #eee}
+tr:nth-child(even) td{background:#f8fbfe}
+.ft{margin-top:16px;border-top:1px solid #ddd;padding-top:8px;font-size:9px;color:#aaa;display:flex;justify-content:space-between}
+.badge{display:inline-block;padding:3px 10px;border-radius:20px;font-weight:700;font-size:11px;border:1px solid ${cl.color};color:${cl.color};background:${cl.bg}22}
+.who td,.who th{font-size:9.5px}
+.who th{background:#eee;color:#444}
+@media print{body{padding:10px 14px}}
+</style></head><body>
+<div class="hdr">
+  <div>
+    <h1>🫀 Blutdruck-Bericht</h1>
+    <p>Messzeitraum: <strong>${von} – ${bis}</strong> &nbsp;|&nbsp; ${sorted.length} Messungen</p>
+    <p>Erstellt: ${today}</p>
+  </div>
+  <div style="text-align:right;color:#999;font-size:10px;padding-top:4px">Für Arzt / Ärztin</div>
+</div>
+<div class="meta">
+  <div class="mb"><div class="v" style="color:#1a4f7a">${avgSys}</div><div class="l">Ø Systole mmHg</div></div>
+  <div class="mb"><div class="v" style="color:#1a6940">${avgDia}</div><div class="l">Ø Diastole mmHg</div></div>
+  ${avgPuls?`<div class="mb"><div class="v" style="color:#b05000">${avgPuls}</div><div class="l">Ø Puls bpm</div></div>`:""}
+  <div class="mb"><div class="v" style="font-size:14px;color:${cl.color}">${cl.label}</div><div class="l">Klassifikation</div></div>
+</div>
+<h2>Blutdruckverlauf</h2>
+<div class="chart"><img src="${chartB64}" alt="Verlaufskurve"/></div>
+<h2>Empfehlung</h2>
+<div class="rec"><strong>Basierend auf Ø ${avgSys}/${avgDia} mmHg:</strong><br/>${rec}<br/><br/>
+<em style="font-size:9.5px;color:#bbb">Automatisch generierter Hinweis – kein Ersatz für ärztliche Diagnose.</em></div>
+<h2>WHO-Klassifikation (Referenz)</h2>
+<table class="who" style="margin-bottom:14px">
+<tr><th>Systole</th><th>Diastole</th><th>Kategorie</th><th>Empfehlung</th></tr>
+<tr><td>&lt;120</td><td>&lt;80</td><td style="color:#2ecc71">Optimal</td><td>1× jährlich</td></tr>
+<tr><td>&lt;130</td><td>&lt;85</td><td style="color:#27ae60">Normal</td><td>1× jährlich</td></tr>
+<tr><td>&lt;140</td><td>&lt;90</td><td style="color:#d4a000">Hochnormal</td><td>Lebensstil, 2× jährlich</td></tr>
+<tr><td>&lt;160</td><td>&lt;100</td><td style="color:#e67e22">Grad 1</td><td>Arztgespräch, monatlich</td></tr>
+<tr><td>&lt;180</td><td>&lt;110</td><td style="color:#e74c3c">Grad 2</td><td>Behandlung dringend</td></tr>
+<tr><td>≥180</td><td>≥110</td><td style="color:#c0392b">Grad 3</td><td>Sofort zum Arzt</td></tr>
+</table>
+<h2>Messtabelle (letzte ${Math.min(sorted.length,50)} Messungen)</h2>
+<table><tr><th>Datum</th><th>Uhrzeit</th><th>Systole</th><th>Diastole</th><th>Puls</th><th>Klassifikation</th><th>Notiz</th></tr>
+${rows}</table>
+<div class="ft"><span>Blutdruck-Tracker · ${today}</span><span>${von} – ${bis} · ${sorted.length} Messungen</span></div>
+</body></html>`;
+
+  const b=new Blob([html],{type:"text/html"});
+  const u=URL.createObjectURL(b);
+  const w=window.open(u,"_blank");
+  if(w) w.onload=()=>setTimeout(()=>w.print(),400);
+}
+
+// ── Tooltip ──────────────────────────────────────────────────────────────────
+const Tip = ({active,payload}) => {
+  if(!active||!payload?.length) return null;
+  return (
+    <div style={{background:"#1e2a3a",border:"1px solid #2d4060",borderRadius:8,padding:"9px 13px",fontSize:13}}>
+      <div style={{color:"#8ab4d4",marginBottom:3}}>{payload[0]?.payload?.label}</div>
+      {payload.map(p=><div key={p.name} style={{color:p.color}}>{p.name}: <b>{p.value}</b> mmHg</div>)}
+    </div>
+  );
+};
+
+// ── App ───────────────────────────────────────────────────────────────────────
+function App() {
+  const [data, setData]   = useState(load);
+  const [view, setView]   = useState("eingabe");
+  const [form, setForm]   = useState({
+    datum: new Date().toISOString().slice(0,10),
+    uhrzeit: new Date().toTimeString().slice(0,5),
+    systole:"", diastole:"", puls:"", notiz:""
+  });
+  const [saved, setSaved] = useState(false);
+  const [delId, setDelId] = useState(null);
+
+  const sorted = useMemo(()=>[...data].sort((a,b)=>(a.datum+a.uhrzeit).localeCompare(b.datum+b.uhrzeit)),[data]);
+  const chartD = sorted.map(m=>({label:`${m.datum.slice(5)} ${m.uhrzeit}`,Systole:m.systole,Diastole:m.diastole}));
+
+  const stats = useMemo(()=>{
+    if(!data.length) return null;
+    return {
+      sys:avg(data.map(m=>m.systole)), dia:avg(data.map(m=>m.diastole)),
+      puls:avg(data.filter(m=>m.puls).map(m=>m.puls)),
+      maxSys:Math.max(...data.map(m=>m.systole)), minSys:Math.min(...data.map(m=>m.systole)),
+      maxDia:Math.max(...data.map(m=>m.diastole)), minDia:Math.min(...data.map(m=>m.diastole)),
+      n:data.length
+    };
+  },[data]);
+
+  function submit() {
+    const sys=parseInt(form.systole), dia=parseInt(form.diastole);
+    if(!sys||!dia||sys<60||sys>250||dia<40||dia>150) return;
+    const puls=form.puls?parseInt(form.puls):null;
+    const updated=[...data,{...form,systole:sys,diastole:dia,puls,id:Date.now()}];
+    setData(updated); save(updated);
+    setForm(f=>({...f,systole:"",diastole:"",puls:"",notiz:""}));
+    setSaved(true); setTimeout(()=>setSaved(false),2000);
+  }
+
+  function del(id) {
+    const updated=data.filter(m=>m.id!==id);
+    setData(updated); save(updated); setDelId(null);
+  }
+
+  const cls = form.systole&&form.diastole ? classify(parseInt(form.systole),parseInt(form.diastole)) : null;
+
+  // Styles
+  const S = {
+    app:{minHeight:"100vh",background:"#0f1923",color:"#d4e8f5",fontFamily:"-apple-system,BlinkMacSystemFont,'SF Pro Display',sans-serif",maxWidth:480,margin:"0 auto",paddingBottom:80},
+    hdr:{background:"linear-gradient(135deg,#1a3a5c,#0f1923)",padding:"env(safe-area-inset-top,20px) 20px 16px",borderBottom:"1px solid #1e3350"},
+    nav:{display:"flex",background:"#111d2b",borderBottom:"1px solid #1e3350",position:"sticky",top:0,zIndex:10},
+    nb:(a)=>({flex:1,padding:"13px 4px",background:"none",border:"none",borderBottom:a?"2px solid #4a9fd4":"2px solid transparent",color:a?"#4a9fd4":"#5a7a94",fontSize:11,fontWeight:a?600:400,cursor:"pointer"}),
+    sec:{padding:"18px 18px 0"},
+    lbl:{fontSize:11,color:"#6a9bbf",marginBottom:5,display:"block",letterSpacing:.5,textTransform:"uppercase"},
+    inp:{width:"100%",background:"#1a2d3f",border:"1px solid #1e3350",borderRadius:10,padding:"12px 14px",color:"#d4e8f5",fontSize:16,boxSizing:"border-box",outline:"none"},
+    row:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12,marginBottom:14},
+    bigI:{background:"#1a2d3f",border:"1px solid #1e3350",borderRadius:10,padding:"14px",color:"#d4e8f5",fontSize:30,fontWeight:700,width:"100%",boxSizing:"border-box",outline:"none",textAlign:"center"},
+    badge:(c)=>({display:"inline-block",background:c+"22",color:c,border:`1px solid ${c}44`,borderRadius:20,padding:"4px 12px",fontSize:13,fontWeight:600,marginTop:8}),
+    btn:{width:"100%",background:"linear-gradient(135deg,#1a6fa8,#1a4f7a)",color:"#fff",border:"none",borderRadius:12,padding:"15px",fontSize:16,fontWeight:600,cursor:"pointer",marginTop:6},
+    card:{background:"#141f2e",border:"1px solid #1e3350",borderRadius:12,padding:"14px 16px",marginBottom:10},
+    expBtn:{width:"100%",background:"linear-gradient(135deg,#1a5c3a,#0f3d26)",color:"#7defa7",border:"1px solid #2a7a4a",borderRadius:12,padding:"13px",fontSize:14,fontWeight:600,cursor:"pointer",marginBottom:14,display:"flex",alignItems:"center",justifyContent:"center",gap:8},
+    sg:{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:10,marginBottom:14},
+    sc:{background:"#141f2e",border:"1px solid #1e3350",borderRadius:12,padding:"13px 8px",textAlign:"center"},
+  };
+
+  const WHO = [["< 120 / 80","Optimal","#2ecc71"],["< 130 / 85","Normal","#27ae60"],["< 140 / 90","Hochnormal","#f39c12"],["< 160 / 100","Grad 1","#e67e22"],["< 180 / 110","Grad 2","#e74c3c"],["≥ 180 / 110","Grad 3","#c0392b"]];
+
+  return (
+    <div style={S.app}>
+      {/* Header */}
+      <div style={S.hdr}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+          <div style={{display:"flex",alignItems:"center",gap:10}}>
+            <span style={{fontSize:26}}>🫀</span>
+            <div>
+              <div style={{fontSize:20,fontWeight:700,color:"#fff",letterSpacing:-.5}}>Blutdruck</div>
+              <div style={{fontSize:12,color:"#6a9bbf",marginTop:1}}>{data.length} Messungen</div>
+            </div>
+          </div>
+          {data.length>0&&(
+            <button onClick={()=>exportPDF(data)}
+              style={{background:"linear-gradient(135deg,#1a5c3a,#0f3d26)",color:"#7defa7",border:"1px solid #2a7a4a",borderRadius:10,padding:"7px 13px",fontSize:12,fontWeight:600,cursor:"pointer"}}>
+              📄 PDF
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Nav */}
+      <div style={S.nav}>
+        {[["eingabe","➕ Messen"],["verlauf","📋 Verlauf"],["statistik","📊 Statistik"]].map(([k,l])=>(
+          <button key={k} style={S.nb(view===k)} onClick={()=>setView(k)}>{l}</button>
+        ))}
+      </div>
+
+      {/* EINGABE */}
+      {view==="eingabe"&&(
+        <div style={S.sec}>
+          <div style={S.row}>
+            <div><label style={S.lbl}>Datum</label>
+              <input type="date" style={S.inp} value={form.datum} onChange={e=>setForm(f=>({...f,datum:e.target.value}))}/></div>
+            <div><label style={S.lbl}>Uhrzeit</label>
+              <input type="time" style={S.inp} value={form.uhrzeit} onChange={e=>setForm(f=>({...f,uhrzeit:e.target.value}))}/></div>
+          </div>
+          <div style={S.row}>
+            <div><label style={S.lbl}>Systole (oben)</label>
+              <input type="number" inputMode="numeric" placeholder="120" style={S.bigI} value={form.systole} onChange={e=>setForm(f=>({...f,systole:e.target.value}))}/></div>
+            <div><label style={S.lbl}>Diastole (unten)</label>
+              <input type="number" inputMode="numeric" placeholder="80" style={S.bigI} value={form.diastole} onChange={e=>setForm(f=>({...f,diastole:e.target.value}))}/></div>
+          </div>
+          <div style={{marginBottom:14}}>
+            <label style={S.lbl}>Puls (optional)</label>
+            <input type="number" inputMode="numeric" placeholder="72" style={{...S.inp,fontSize:18}} value={form.puls} onChange={e=>setForm(f=>({...f,puls:e.target.value}))}/>
+          </div>
+          <div style={{marginBottom:16}}>
+            <label style={S.lbl}>Notiz (optional)</label>
+            <input type="text" placeholder="z. B. nach Sport, morgens…" style={S.inp} value={form.notiz} onChange={e=>setForm(f=>({...f,notiz:e.target.value}))}/>
+          </div>
+          {cls&&<div style={{textAlign:"center",marginBottom:10}}><span style={S.badge(cls.color)}>{cls.label}</span></div>}
+          <button style={{...S.btn,background:saved?"linear-gradient(135deg,#27ae60,#1e8449)":"linear-gradient(135deg,#1a6fa8,#1a4f7a)"}} onClick={submit}>
+            {saved?"✓ Gespeichert!":"Messung speichern"}
+          </button>
+          <div style={{...S.card,marginTop:18}}>
+            <div style={S.lbl}>WHO-Klassifikation</div>
+            {WHO.map(([r,l,c])=>(
+              <div key={l} style={{display:"flex",justifyContent:"space-between",padding:"4px 0",borderBottom:"1px solid #1a2d3f",fontSize:13}}>
+                <span style={{color:"#8ab4d4"}}>{r}</span><span style={{color:c}}>{l}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* VERLAUF */}
+      {view==="verlauf"&&(
+        <div style={S.sec}>
+          {data.length>0&&(
+            <button onClick={()=>exportPDF(data)} style={S.expBtn}>📄 Arztbericht als PDF exportieren</button>
+          )}
+          {sorted.length===0&&<div style={{textAlign:"center",color:"#4a6a84",padding:"40px 0"}}>Noch keine Messungen.</div>}
+          {sorted.length>1&&(
+            <div style={{...S.card,marginBottom:16}}>
+              <div style={{...S.lbl,marginBottom:10}}>Verlauf</div>
+              <ResponsiveContainer width="100%" height={195}>
+                <LineChart data={chartD} margin={{top:5,right:5,left:-22,bottom:5}}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#1e3350"/>
+                  <XAxis dataKey="label" tick={{fill:"#4a6a84",fontSize:9}} interval="preserveStartEnd"/>
+                  <YAxis tick={{fill:"#4a6a84",fontSize:9}} domain={[50,200]}/>
+                  <Tooltip content={<Tip/>}/>
+                  <ReferenceLine y={140} stroke="#e74c3c44" strokeDasharray="4 4"/>
+                  <ReferenceLine y={90} stroke="#e67e2244" strokeDasharray="4 4"/>
+                  <Line type="monotone" dataKey="Systole" stroke="#4a9fd4" strokeWidth={2} dot={{r:3}}/>
+                  <Line type="monotone" dataKey="Diastole" stroke="#2ecc71" strokeWidth={2} dot={{r:3}}/>
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+          {[...sorted].reverse().map(m=>{
+            const cl=classify(m.systole,m.diastole);
+            return (
+              <div key={m.id} style={S.card}>
+                <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start"}}>
+                  <div>
+                    <div style={{fontSize:12,color:"#6a9bbf",marginBottom:3}}>{fmtDate(m.datum)} · {m.uhrzeit}</div>
+                    <div style={{fontSize:24,fontWeight:700,letterSpacing:-1}}>
+                      <span style={{color:"#4a9fd4"}}>{m.systole}</span>
+                      <span style={{color:"#3a5a74",margin:"0 4px"}}>/</span>
+                      <span style={{color:"#2ecc71"}}>{m.diastole}</span>
+                      <span style={{fontSize:13,color:"#6a9bbf",marginLeft:5}}>mmHg</span>
+                      {m.puls&&<span style={{fontSize:13,color:"#e8a04a",marginLeft:8}}>♥ {m.puls}</span>}
+                    </div>
+                    {m.notiz&&<div style={{fontSize:12,color:"#5a7a94",marginTop:2}}>{m.notiz}</div>}
+                    <span style={S.badge(cl.color)}>{cl.label}</span>
+                  </div>
+                  <button onClick={()=>setDelId(m.id)} style={{background:"none",border:"none",color:"#3a5a74",fontSize:20,cursor:"pointer",lineHeight:1}}>×</button>
+                </div>
+                {delId===m.id&&(
+                  <div style={{marginTop:10,display:"flex",gap:8}}>
+                    <button onClick={()=>del(m.id)} style={{flex:1,background:"#c0392b",border:"none",borderRadius:8,color:"#fff",padding:"8px",cursor:"pointer",fontSize:13}}>Löschen</button>
+                    <button onClick={()=>setDelId(null)} style={{flex:1,background:"#1e3350",border:"none",borderRadius:8,color:"#aaa",padding:"8px",cursor:"pointer",fontSize:13}}>Abbrechen</button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* STATISTIK */}
+      {view==="statistik"&&(
+        <div style={S.sec}>
+          {!stats?(
+            <div style={{textAlign:"center",color:"#4a6a84",padding:"40px 0"}}>Noch keine Daten.</div>
+          ):(
+            <>
+              <button onClick={()=>exportPDF(data)} style={S.expBtn}>📄 Arztbericht als PDF exportieren</button>
+              <div style={{...S.card,marginBottom:14,textAlign:"center"}}>
+                <div style={S.lbl}>Durchschnitt ({stats.n} Messungen)</div>
+                <div style={{fontSize:40,fontWeight:700,letterSpacing:-2,margin:"8px 0"}}>
+                  <span style={{color:"#4a9fd4"}}>{stats.sys}</span>
+                  <span style={{color:"#2d4a60",margin:"0 5px"}}>/</span>
+                  <span style={{color:"#2ecc71"}}>{stats.dia}</span>
+                </div>
+                <div style={{color:"#6a9bbf",fontSize:13}}>mmHg</div>
+                {stats.puls>0&&<div style={{color:"#e8a04a",marginTop:5,fontSize:13}}>♥ Ø {stats.puls} bpm</div>}
+                <span style={S.badge(classify(stats.sys,stats.dia).color)}>{classify(stats.sys,stats.dia).label}</span>
+              </div>
+              <div style={{...S.card,borderLeft:"3px solid #f39c12",marginBottom:14}}>
+                <div style={{...S.lbl,marginBottom:5}}>Empfehlung</div>
+                <div style={{fontSize:13,color:"#c8d8e8",lineHeight:1.6}}>{recommend(stats.sys,stats.dia)}</div>
+                <div style={{fontSize:11,color:"#4a6a84",marginTop:7}}>⚕️ Kein Ersatz für ärztliche Diagnose.</div>
+              </div>
+              <div style={S.sg}>
+                {[["maxSys","Max Sys.","#4a9fd4"],["minSys","Min Sys.","#4a9fd4"],["maxDia","Max Dia.","#2ecc71"],["minDia","Min Dia.","#2ecc71"]].map(([k,l,c])=>(
+                  <div key={k} style={S.sc}><div style={{fontSize:24,fontWeight:700,color:c}}>{stats[k]}</div><div style={{fontSize:10,color:"#6a9bbf",marginTop:2}}>{l}</div></div>
+                ))}
+                <div style={S.sc}><div style={{fontSize:24,fontWeight:700,color:"#4a9fd4"}}>{stats.maxSys-stats.minSys}</div><div style={{fontSize:10,color:"#6a9bbf",marginTop:2}}>Spanne Sys.</div></div>
+                <div style={S.sc}><div style={{fontSize:24,fontWeight:700,color:"#2ecc71"}}>{stats.maxDia-stats.minDia}</div><div style={{fontSize:10,color:"#6a9bbf",marginTop:2}}>Spanne Dia.</div></div>
+              </div>
+              {sorted.length>1&&(
+                <div style={S.card}>
+                  <div style={{...S.lbl,marginBottom:10}}>Kurvendiagramm</div>
+                  <ResponsiveContainer width="100%" height={215}>
+                    <LineChart data={chartD} margin={{top:5,right:20,left:-22,bottom:5}}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#1e3350"/>
+                      <XAxis dataKey="label" tick={{fill:"#4a6a84",fontSize:9}} interval="preserveStartEnd"/>
+                      <YAxis tick={{fill:"#4a6a84",fontSize:9}} domain={[50,200]}/>
+                      <Tooltip content={<Tip/>}/>
+                      <Legend wrapperStyle={{fontSize:11,color:"#6a9bbf"}}/>
+                      <ReferenceLine y={140} stroke="#e74c3c55" strokeDasharray="4 4" label={{value:"140",fill:"#e74c3c99",fontSize:9}}/>
+                      <ReferenceLine y={90} stroke="#e67e2255" strokeDasharray="4 4" label={{value:"90",fill:"#e67e2299",fontSize:9}}/>
+                      <Line type="monotone" dataKey="Systole" stroke="#4a9fd4" strokeWidth={2.5} dot={{r:4}} activeDot={{r:6}}/>
+                      <Line type="monotone" dataKey="Diastole" stroke="#2ecc71" strokeWidth={2.5} dot={{r:4}} activeDot={{r:6}}/>
+                    </LineChart>
+                  </ResponsiveContainer>
+                  <div style={{fontSize:11,color:"#3a5a74",marginTop:5}}>Rote Linien: WHO-Grenzwerte 140/90 mmHg</div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
